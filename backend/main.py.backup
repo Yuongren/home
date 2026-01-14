@@ -1,0 +1,661 @@
+from fastapi import FastAPI, HTTPException, Depends, status, BackgroundTasks, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from sqlalchemy.orm import Session
+from sqlalchemy import and_, or_, func
+from datetime import datetime, timedelta
+from typing import List, Optional
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+import os
+from dotenv import load_dotenv
+import hashlib
+from database import SessionLocal, engine, Base
+from models import User, Job, Quote, Service, Review, Certification, Availability, user_services, job_services
+from schemas import (
+    UserCreate, UserResponse, UserLogin, UserUpdate, Token,
+    JobCreate, JobResponse, JobUpdate, JobStatus,
+    QuoteCreate, QuoteResponse, QuoteUpdate, QuoteStatus,
+    ServiceResponse, ServiceCreate,
+    ReviewCreate, ReviewResponse,
+    CertificationCreate, CertificationResponse,
+    AvailabilityCreate, AvailabilityResponse,
+    ForgotPassword, ResetPassword, SearchQuery, DashboardStats,
+    Role, Urgency
+)
+
+load_dotenv()
+
+# Create tables
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="HomeReps API",
+    version="1.0.0",
+    description="Home repair service marketplace API",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc"
+)
+
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://localhost:8000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Security
+SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-here-change-in-production")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+RESET_TOKEN_EXPIRE_MINUTES = 15
+
+pwd_context = CryptContext(schemes=["sha256_crypt"], deprecated="auto")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/login")
+
+# Database dependency
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# Auth utilities
+def verify_password(plain_password, hashed_password):
+    return get_password_hash(plain_password) == hashed_password
+
+def get_password_hash(password):
+    # Simple SHA-256 hash for now
+    pepper = os.getenv("PEPPER", "home-reps-pepper")
+    return hashlib.sha256(f"{password}{pepper}".encode()).hexdigest()
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.utcnow() + expires_delta
+    else:
+        expire = datetime.utcnow() + timedelta(minutes=15)
+    to_encode.update({"exp": expire, "type": "access"})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+def create_reset_token(email: str):
+    expires = timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES)
+    return create_access_token(data={"sub": email, "type": "reset"}, expires_delta=expires)
+
+async def get_current_user(db: Session = Depends(get_db), token: str = Depends(oauth2_scheme)):
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        email: str = payload.get("sub")
+        token_type: str = payload.get("type")
+        if email is None or token_type != "access":
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+    
+    user = db.query(User).filter(User.email == email).first()
+    if user is None or not user.is_active:
+        raise credentials_exception
+    return user
+
+async def get_current_pro(current_user: User = Depends(get_current_user)):
+    if current_user.role != Role.PRO:
+        raise HTTPException(status_code=403, detail="Only professionals can access this endpoint")
+    return current_user
+
+async def get_current_customer(current_user: User = Depends(get_current_user)):
+    if current_user.role != Role.CUSTOMER:
+        raise HTTPException(status_code=403, detail="Only customers can access this endpoint")
+    return current_user
+
+# Email simulation
+def send_reset_email(email: str, token: str):
+    reset_link = f"http://localhost:3000/reset-password?token={token}"
+    print(f"📧 Password reset link for {email}: {reset_link}")
+    return True
+
+def send_welcome_email(email: str, name: str):
+    print(f"📧 Welcome email sent to {name} <{email}>")
+    return True
+
+# Initialize default data
+def init_default_data(db: Session):
+    # Check if services already exist
+    if db.query(Service).count() == 0:
+        services = [
+            Service(
+                name="Electrical Repair",
+                category="electrical",
+                duration="1-2 hours",
+                price_range="$50-$150",
+                is_green_certified=True,
+                description="Fix electrical issues, install outlets, lighting repairs",
+                icon="⚡"
+            ),
+            Service(
+                name="Plumbing Fix",
+                category="plumbing",
+                duration="1-3 hours",
+                price_range="$75-$200",
+                is_green_certified=True,
+                description="Fix leaks, install fixtures, pipe repairs",
+                icon="🔧"
+            ),
+            Service(
+                name="General Handyman",
+                category="handyman",
+                duration="2-4 hours",
+                price_range="$60-$120",
+                is_green_certified=False,
+                description="General repairs, furniture assembly, small fixes",
+                icon="🛠️"
+            ),
+        ]
+        db.add_all(services)
+        db.commit()
+        print("✅ Default services initialized")
+    
+    # Create a test user if none exists
+    if db.query(User).count() == 0:
+        test_user = User(
+            name="Test User",
+            email="test@example.com",
+            phone="123-456-7890",
+            password=get_password_hash("password123"),
+            role="customer",
+            rating=0.0,
+            is_active=True
+        )
+        db.add(test_user)
+        db.commit()
+        print("✅ Test user created: test@example.com / password123")
+
+# ==================== PUBLIC ENDPOINTS ====================
+
+@app.post("/api/register", response_model=Token, tags=["Authentication"])
+def register(user: UserCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """Register a new user - FIXED VERSION"""
+    print(f"🔍 DEBUG: Registration attempt for: {user.email}")
+    
+    # Check if user already exists
+    db_user = db.query(User).filter(User.email == user.email).first()
+    if db_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    try:
+        # Hash the password
+        hashed_password = get_password_hash(user.password)
+        print(f"🔍 DEBUG: Password hashed: {hashed_password[:20]}...")
+        
+        # Create new user
+        db_user = User(
+            name=user.name,
+            email=user.email,
+            phone=user.phone,
+            password=hashed_password,
+            role=user.role.value,
+            rating=0.0,
+            is_active=True,
+            bio="",  # Add empty bio
+            profile_image=""  # Add empty profile_image
+        )
+        
+        db.add(db_user)
+        db.commit()
+        db.refresh(db_user)
+        print(f"✅ DEBUG: User created successfully with ID: {db_user.id}")
+        
+        # Create access token
+        access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        access_token = create_access_token(
+            data={"sub": user.email},
+            expires_delta=access_token_expires
+        )
+        
+        # Return user data - MAKE SURE ALL FIELDS ARE PRESENT
+        user_response = {
+            "id": db_user.id,
+            "name": db_user.name,
+            "email": db_user.email,
+            "phone": db_user.phone,
+            "role": db_user.role,
+            "rating": db_user.rating,
+            "is_active": db_user.is_active,
+            "created_at": db_user.created_at,
+            "bio": db_user.bio if db_user.bio else "",  # Ensure bio exists
+            "profile_image": db_user.profile_image if db_user.profile_image else ""  # Ensure profile_image exists
+        }
+        
+        print(f"✅ Registration successful for: {user.email}")
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "user": user_response
+        }
+        
+    except Exception as e:
+        print(f"❌ DEBUG: Registration error: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Registration failed: {str(e)}")
+
+@app.post("/api/login", response_model=Token, tags=["Authentication"])
+def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    """Login user - FIXED VERSION"""
+    print(f"🔍 DEBUG: Login attempt for: {form_data.username}")
+    
+    user = db.query(User).filter(User.email == form_data.username).first()
+    if not user:
+        print(f"❌ DEBUG: User not found: {form_data.username}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+        )
+    
+    # Verify password
+    if not verify_password(form_data.password, user.password):
+        print(f"❌ DEBUG: Password verification failed for: {form_data.username}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+        )
+    
+    print(f"✅ DEBUG: Password verified successfully for user ID: {user.id}")
+    
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": user.email},
+        expires_delta=access_token_expires
+    )
+    
+    # Return user data - MAKE SURE ALL FIELDS ARE PRESENT
+    user_response = {
+        "id": user.id,
+        "name": user.name,
+        "email": user.email,
+        "phone": user.phone,
+        "role": user.role,
+        "rating": user.rating,
+        "is_active": user.is_active,
+        "created_at": user.created_at,
+        "bio": user.bio if user.bio else "",  # Ensure bio exists
+        "profile_image": user.profile_image if user.profile_image else ""  # Ensure profile_image exists
+    }
+    
+    print(f"✅ Login successful for: {user.email}")
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": user_response
+    }
+
+@app.post("/api/forgot-password", tags=["Authentication"])
+def forgot_password(forgot_data: ForgotPassword, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """Request password reset"""
+    user = db.query(User).filter(User.email == forgot_data.email).first()
+    if user:
+        reset_token = create_reset_token(user.email)
+        background_tasks.add_task(send_reset_email, user.email, reset_token)
+    
+    # Always return success to prevent email enumeration
+    return {"message": "If an account exists, a reset email has been sent"}
+
+@app.post("/api/reset-password", tags=["Authentication"])
+def reset_password(reset_data: ResetPassword, db: Session = Depends(get_db)):
+    """Reset password with token"""
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Invalid or expired reset token"
+    )
+    
+    try:
+        payload = jwt.decode(reset_data.token, SECRET_KEY, algorithms=[ALGORITHM])
+        email: str = payload.get("sub")
+        token_type: str = payload.get("type")
+        if email is None or token_type != "reset":
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+    
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        raise credentials_exception
+    
+    hashed_password = get_password_hash(reset_data.new_password)
+    user.password = hashed_password
+    db.commit()
+    
+    return {"message": "Password reset successful"}
+
+@app.get("/api/services", response_model=List[ServiceResponse], tags=["Services"])
+def get_services(
+    category: Optional[str] = None,
+    green_certified: Optional[bool] = None,
+    db: Session = Depends(get_db)
+):
+    """Get all services with optional filtering"""
+    query = db.query(Service)
+    
+    if category:
+        query = query.filter(Service.category == category)
+    if green_certified is not None:
+        query = query.filter(Service.is_green_certified == green_certified)
+    
+    return query.all()
+
+@app.get("/api/jobs/open", response_model=List[JobResponse], tags=["Jobs"])
+def get_open_jobs(
+    skip: int = 0,
+    limit: int = 20,
+    category: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Get open jobs for professionals to browse"""
+    query = db.query(Job).filter(Job.status == JobStatus.OPEN)
+    
+    if category:
+        query = query.join(job_services).join(Service).filter(Service.category == category)
+    
+    jobs = query.offset(skip).limit(limit).all()
+    
+    # Add quotes count
+    for job in jobs:
+        job.quotes_count = len(job.quotes)
+    
+    return jobs
+
+@app.get("/api/pros", response_model=List[UserResponse], tags=["Professionals"])
+def get_pros(
+    skip: int = 0,
+    limit: int = 20,
+    service_id: Optional[int] = None,
+    min_rating: Optional[float] = None,
+    db: Session = Depends(get_db)
+):
+    """Get all professionals with optional filtering"""
+    query = db.query(User).filter(User.role == Role.PRO, User.is_active == True)
+    
+    if service_id:
+        query = query.join(user_services).filter(user_services.c.service_id == service_id)
+    
+    if min_rating:
+        query = query.filter(User.rating >= min_rating)
+    
+    return query.offset(skip).limit(limit).all()
+
+@app.get("/api/search", response_model=List[JobResponse], tags=["Search"])
+def search_jobs(
+    q: Optional[str] = None,
+    category: Optional[str] = None,
+    location: Optional[str] = None,
+    min_budget: Optional[float] = None,
+    max_budget: Optional[float] = None,
+    urgency: Optional[Urgency] = None,
+    green_certified: Optional[bool] = None,
+    skip: int = 0,
+    limit: int = 20,
+    db: Session = Depends(get_db)
+):
+    """Search jobs with multiple filters"""
+    query = db.query(Job).filter(Job.status == JobStatus.OPEN)
+    
+    if q:
+        query = query.filter(
+            or_(
+                Job.title.ilike(f"%{q}%"),
+                Job.description.ilike(f"%{q}%")
+            )
+        )
+    
+    if category:
+        query = query.join(job_services).join(Service).filter(Service.category == category)
+    
+    if location:
+        query = query.filter(Job.location.ilike(f"%{location}%"))
+    
+    if min_budget:
+        query = query.filter(Job.budget >= min_budget)
+    
+    if max_budget:
+        query = query.filter(Job.budget <= max_budget)
+    
+    if urgency:
+        query = query.filter(Job.urgency == urgency)
+    
+    if green_certified:
+        query = query.join(job_services).join(Service).filter(Service.is_green_certified == True)
+    
+    jobs = query.offset(skip).limit(limit).all()
+    
+    for job in jobs:
+        job.quotes_count = len(job.quotes)
+    
+    return jobs
+
+# ==================== PROTECTED ENDPOINTS ====================
+
+@app.post("/api/jobs", response_model=JobResponse, tags=["Jobs"])
+def create_job(
+    job: JobCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_customer)
+):
+    """Create a new job (Customer only)"""
+    db_job = Job(
+        **job.dict(exclude={"service_ids"}),
+        customer_id=current_user.id,
+        status=JobStatus.OPEN
+    )
+    
+    # Add services to job
+    if job.service_ids:
+        services = db.query(Service).filter(Service.id.in_(job.service_ids)).all()
+        db_job.services.extend(services)
+    
+    db.add(db_job)
+    db.commit()
+    db.refresh(db_job)
+    
+    db_job.quotes_count = 0
+    return db_job
+
+@app.get("/api/my-jobs", response_model=List[JobResponse], tags=["Jobs"])
+def get_my_jobs(
+    status: Optional[JobStatus] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Get current user's jobs"""
+    if current_user.role == Role.CUSTOMER:
+        query = db.query(Job).filter(Job.customer_id == current_user.id)
+    else:
+        # For pros, show jobs they've quoted on or are assigned to
+        job_ids = [q.job_id for q in current_user.quotes]
+        query = db.query(Job).filter(Job.id.in_(job_ids))
+    
+    if status:
+        query = query.filter(Job.status == status)
+    
+    jobs = query.order_by(Job.created_at.desc()).all()
+    
+    for job in jobs:
+        job.quotes_count = len(job.quotes)
+    
+    return jobs
+
+@app.get("/api/jobs/{job_id}", response_model=JobResponse, tags=["Jobs"])
+def get_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Get specific job by ID"""
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    # Check authorization
+    if job.customer_id != current_user.id and current_user.role != Role.PRO:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    job.quotes_count = len(job.quotes)
+    return job
+
+@app.put("/api/jobs/{job_id}", response_model=JobResponse, tags=["Jobs"])
+def update_job(
+    job_id: int,
+    job_update: JobUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Update a job"""
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    # Only job owner can update
+    if job.customer_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    # Update fields
+    update_data = job_update.dict(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(job, field, value)
+    
+    db.commit()
+    db.refresh(job)
+    
+    job.quotes_count = len(job.quotes)
+    return job
+
+@app.delete("/api/jobs/{job_id}", tags=["Jobs"])
+def delete_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Delete a job"""
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    if job.customer_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    db.delete(job)
+    db.commit()
+    return {"message": "Job deleted successfully"}
+
+@app.post("/api/quotes", response_model=QuoteResponse, tags=["Quotes"])
+def create_quote(
+    quote: QuoteCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_pro)
+):
+    """Submit a quote for a job (Pro only)"""
+    job = db.query(Job).filter(Job.id == quote.job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    if job.status != JobStatus.OPEN:
+        raise HTTPException(status_code=400, detail="Job is not open for quotes")
+    
+    # Check if pro already quoted
+    existing_quote = db.query(Quote).filter(
+        Quote.job_id == quote.job_id,
+        Quote.pro_id == current_user.id
+    ).first()
+    
+    if existing_quote:
+        raise HTTPException(status_code=400, detail="You have already quoted on this job")
+    
+    db_quote = Quote(
+        **quote.dict(),
+        pro_id=current_user.id,
+        status=QuoteStatus.PENDING,
+        expires_at=datetime.utcnow() + timedelta(days=7)
+    )
+    
+    db.add(db_quote)
+    db.commit()
+    db.refresh(db_quote)
+    return db_quote
+
+@app.get("/api/dashboard/stats", response_model=DashboardStats, tags=["Dashboard"])
+def get_dashboard_stats(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Get dashboard statistics"""
+    if current_user.role == Role.CUSTOMER:
+        total_jobs = db.query(Job).filter(Job.customer_id == current_user.id).count()
+        active_jobs = db.query(Job).filter(
+            Job.customer_id == current_user.id,
+            Job.status.in_([JobStatus.OPEN, JobStatus.ASSIGNED, JobStatus.IN_PROGRESS])
+        ).count()
+        pending_quotes = 0
+        total_earnings = 0
+        avg_rating = current_user.rating or 0
+        upcoming_jobs = db.query(Job).filter(
+            Job.customer_id == current_user.id,
+            Job.status == JobStatus.ASSIGNED
+        ).count()
+    else:
+        total_jobs = db.query(Job).filter(Job.pro_id == current_user.id).count()
+        active_jobs = db.query(Job).filter(
+            Job.pro_id == current_user.id,
+            Job.status.in_([JobStatus.ASSIGNED, JobStatus.IN_PROGRESS])
+        ).count()
+        pending_quotes = db.query(Quote).filter(
+            Quote.pro_id == current_user.id,
+            Quote.status == QuoteStatus.PENDING
+        ).count()
+        
+        # Calculate earnings from completed jobs
+        completed_jobs = db.query(Job).filter(
+            Job.pro_id == current_user.id,
+            Job.status == JobStatus.COMPLETED
+        ).all()
+        total_earnings = sum([job.budget for job in completed_jobs])
+        
+        avg_rating = current_user.rating or 0
+        upcoming_jobs = db.query(Job).filter(
+            Job.pro_id == current_user.id,
+            Job.status == JobStatus.ASSIGNED
+        ).count()
+    
+    return DashboardStats(
+        total_jobs=total_jobs,
+        active_jobs=active_jobs,
+        pending_quotes=pending_quotes,
+        total_earnings=total_earnings,
+        avg_rating=avg_rating,
+        upcoming_jobs=upcoming_jobs
+    )
+
+@app.get("/api/health", tags=["Health"])
+def health_check():
+    """Health check endpoint"""
+    return {"status": "healthy", "timestamp": datetime.utcnow()}
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize default data on startup"""
+    db = SessionLocal()
+    try:
+        init_default_data(db)
+    finally:
+        db.close()
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
